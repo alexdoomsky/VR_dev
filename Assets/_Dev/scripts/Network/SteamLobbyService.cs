@@ -8,7 +8,7 @@ public class SteamLobbyService : MonoBehaviour
     public static SteamLobbyService I { get; private set; }
     const string KEY_HOST = "mirrorhost", KEY_HOSTUP = "hostup";
     Callback<LobbyDataUpdate_t> cbDataUpdate;
-    // ?? Ñîñòîÿíèå ??????????????????????????????????????????????
+    // ?? Состояние ??????????????????????????????????????????????
     public CSteamID LobbyId { get; private set; }
     public bool InLobby => LobbyId.IsValid() && LobbyId != CSteamID.Nil;
     public bool IsHost { get; private set; }
@@ -16,11 +16,12 @@ public class SteamLobbyService : MonoBehaviour
 
     public event Action<bool, string> OnJoined;          // joined ok + error
     public event Action OnMembersChanged;
-    public event Action<string, string> OnChatMsg;       // (èìÿ, òåêñò)
+    public event Action<string, string> OnChatMsg;       // (имя, текст)
+    public event Action<ulong> OnRejoinAvailable;        // игра в этом лобби уже идёт: можно вернуться (hostSteamId)
     public event Action<ulong> OnGameStart;              // hostSteamId
     public event Action OnPartnerLeft;
 
-    // ?? Êîëáýêè Steam ??????????????????????????????????????????
+    // ?? Колбэки Steam ??????????????????????????????????????????
     Callback<LobbyCreated_t> cbCreated;
     Callback<GameLobbyJoinRequested_t> cbJoinReq;
     Callback<LobbyEnter_t> cbEnter;
@@ -30,7 +31,7 @@ public class SteamLobbyService : MonoBehaviour
 
     const string KEY_PLATFORM = "platform";   // "VR" / "PC"
     const string KEY_READY = "ready";      // "1"
-    const string KEY_VERSION = "version";    // çàùèòà îò ðàçíûõ áèëäîâ
+    const string KEY_VERSION = "version";    // защита от разных билдов
 
     void Awake()
     {
@@ -54,7 +55,7 @@ public class SteamLobbyService : MonoBehaviour
     SteamMatchmaking.GetLobbyMemberData(LobbyId, new CSteamID(hostId), KEY_HOSTUP) == "1";
     void OnDataUpdate(LobbyDataUpdate_t p)
     {
-        // Ñðàáàòûâàåò êîãäà ëþáîé ó÷àñòíèê ìåíÿåò SetLobbyMemberData
+        // Срабатывает когда любой участник меняет SetLobbyMemberData
         if (new CSteamID(p.m_ulSteamIDLobby) != LobbyId) return;
         OnMembersChanged?.Invoke();
     }
@@ -62,7 +63,7 @@ public class SteamLobbyService : MonoBehaviour
     {
         if (!InLobby)
         {
-            Debug.LogError("[SteamLobby] Íåëüçÿ ïðèãëàñèòü äðóãà: òû íå íàõîäèøüñÿ â ëîááè.");
+            Debug.LogError("[SteamLobby] Нельзя пригласить друга: ты не находишься в лобби.");
             return;
         }
 
@@ -72,7 +73,7 @@ public class SteamLobbyService : MonoBehaviour
         );
 
         Debug.Log(
-            $"[SteamLobby] Ïðèãëàøåíèå: " +
+            $"[SteamLobby] Приглашение: " +
             $"FriendID={friendId.m_SteamID}, " +
             $"LobbyID={LobbyId.m_SteamID}, " +
             $"Sent={sent}"
@@ -81,8 +82,8 @@ public class SteamLobbyService : MonoBehaviour
         if (!sent)
         {
             Debug.LogError(
-                "[SteamLobby] Steam íå îòïðàâèë ïðèãëàøåíèå. " +
-                "Ïðîâåðü, ÷òî äðóã äîñòóïåí è ëîááè äåéñòâèòåëüíî ñóùåñòâóåò."
+                "[SteamLobby] Steam не отправил приглашение. " +
+                "Проверь, что друг доступен и лобби действительно существует."
             );
         }
     }
@@ -92,13 +93,13 @@ public class SteamLobbyService : MonoBehaviour
         SteamMatchmaking.CreateLobby(ELobbyType.k_ELobbyTypeFriendsOnly, 2);
     }
 
-    // ?? Ïðèñîåäèíèòüñÿ ïî ID ???????????????????????????????????
+    // ?? Присоединиться по ID ???????????????????????????????????
     public void JoinLobby(CSteamID id)
     {
         SteamMatchmaking.JoinLobby(id);
     }
 
-    // ?? Âûéòè èç ëîááè ????????????????????????????????????????
+    // ?? Выйти из лобби ????????????????????????????????????????
     public void LeaveLobby()
     {
         if (!InLobby) return;
@@ -108,17 +109,17 @@ public class SteamLobbyService : MonoBehaviour
         IsHost = false;
     }
 
-    // ?? Îïóáëèêîâàòü ñâîè äàííûå ???????????????????????????????
+    // ?? Опубликовать свои данные ???????????????????????????????
     public void SetMyData(string platform, bool ready)
     {
         if (!InLobby) return;
         var me = SteamUser.GetSteamID();
         SteamMatchmaking.SetLobbyMemberData(LobbyId, KEY_PLATFORM, platform);
         SteamMatchmaking.SetLobbyMemberData(LobbyId, KEY_READY, ready ? "1" : "0");
-        SteamMatchmaking.SetLobbyMemberData(LobbyId, "platform",GameSettings.Mode == ControlMode.VR ? "VR" : "PC");
+        SteamMatchmaking.SetLobbyMemberData(LobbyId, "platform", GameSettings.Mode == ControlMode.VR ? "VR" : "PC");
     }
 
-    // ?? Îòïðàâèòü ñîîáùåíèå â ÷àò ëîááè ???????????????????????
+    // ?? Отправить сообщение в чат лобби ???????????????????????
     public void SendChat(string text)
     {
         if (!InLobby) return;
@@ -126,7 +127,7 @@ public class SteamLobbyService : MonoBehaviour
         SteamMatchmaking.SendLobbyChatMsg(LobbyId, bytes, bytes.Length);
     }
 
-    // ?? Çàïóñòèòü èãðó (òîëüêî õîñò) ??????????????????????????
+    // ?? Запустить игру (только хост) ??????????????????????????
     public void StartGame()
     {
         if (!IsHost || !InLobby) return;
@@ -134,30 +135,30 @@ public class SteamLobbyService : MonoBehaviour
         SteamMatchmaking.SetLobbyGameServer(LobbyId, 0, 0, me);
     }
 
-    // ?? Ïðèãëàñèòü äðóãa ??????????????????????????????????????
+    // ?? Пригласить другa ??????????????????????????????????????
     public void OpenInviteOverlay()
     {
         if (!InLobby) return;
         SteamFriends.ActivateGameOverlayInviteDialog(LobbyId);
     }
 
-    // ?? Äàííûå ó÷àñòíèêà ??????????????????????????????????????
+    // ?? Данные участника ??????????????????????????????????????
     public string GetMemberPlatform(CSteamID id) =>
     SteamMatchmaking.GetLobbyMemberData(LobbyId, id, KEY_PLATFORM);
     public bool GetMemberReady(CSteamID id) =>
     SteamMatchmaking.GetLobbyMemberData(LobbyId, id, KEY_READY) == "1";
 
-    // ?? Ïðîâåðêà: âñå ãîòîâû ???????????????????????????????????
+    // ?? Проверка: все готовы ???????????????????????????????????
     public bool AllReady()
     {
         if (Members.Count < 2) return false;
         foreach (var m in Members)
             if (!GetMemberReady(m)) return false;
-            return true;
+        return true;
     }
 
     // ?????????????????????????????????????????????????????????
-    // Êîëáýêè
+    // Колбэки
     // ?????????????????????????????????????????????????????????
 
     void OnLobbyCreated(LobbyCreated_t p)
@@ -170,9 +171,9 @@ public class SteamLobbyService : MonoBehaviour
         if (p.m_eResult != EResult.k_EResultOK)
         {
             Debug.LogError(
-                $"[SteamLobby] Ñîçäàíèå ëîááè çàâåðøèëîñü îøèáêîé: {p.m_eResult}"
+                $"[SteamLobby] Создание лобби завершилось ошибкой: {p.m_eResult}"
             );
-            // Çäåñü îñòàâü ñóùåñòâóþùóþ îáðàáîòêó îøèáêè.
+            // Здесь оставь существующую обработку ошибки.
             return;
         }
         bool ok = p.m_eResult == EResult.k_EResultOK;
@@ -191,7 +192,7 @@ public class SteamLobbyService : MonoBehaviour
     }
     void OnJoinRequested(GameLobbyJoinRequested_t p)
     {
-        if (InLobby) LeaveLobby();   // äîáàâü ýòó ñòðîêó
+        if (InLobby) LeaveLobby();   // добавь эту строку
         JoinLobby(p.m_steamIDLobby);
     }
 
@@ -209,23 +210,34 @@ public class SteamLobbyService : MonoBehaviour
             (uint)EChatRoomEnterResponse.k_EChatRoomEnterResponseSuccess)
         {
             string error =
-            $"Steam îòêàçàë âî âõîäå. Response={p.m_EChatRoomEnterResponse}";
+            $"Steam отказал во входе. Response={p.m_EChatRoomEnterResponse}";
 
             Debug.LogError("[SteamLobby] " + error);
             OnJoined?.Invoke(false, error);
             return;
         }
 
-        Debug.Log($"[SteamLobby] Óñïåøíî âîøëè â ëîááè {lobbyId.m_SteamID}");
+        Debug.Log($"[SteamLobby] Успешно вошли в лобби {lobbyId.m_SteamID}");
         bool ok = (EChatRoomEnterResponse)p.m_EChatRoomEnterResponse
         == EChatRoomEnterResponse.k_EChatRoomEnterResponseSuccess;
 
-        if (!ok) { OnJoined?.Invoke(false, "Íå óäàëîñü âîéòè â ëîááè."); return; }
+        if (!ok) { OnJoined?.Invoke(false, "Не удалось войти в лобби."); return; }
 
         LobbyId = new CSteamID(p.m_ulSteamIDLobby);
         IsHost = SteamMatchmaking.GetLobbyOwner(LobbyId) == SteamUser.GetSteamID();
         RefreshMembers();
         OnJoined?.Invoke(true, "");
+
+        // Игра в этом лобби уже идёт (мы вылетели и вернулись): подключаемся обратно
+        if (!IsHost &&
+            SteamMatchmaking.GetLobbyGameServer(LobbyId, out _, out _, out CSteamID gameServer) &&
+            gameServer.IsValid())
+        {
+            string hostStr = SteamMatchmaking.GetLobbyData(LobbyId, KEY_HOST);
+            ulong host = ulong.TryParse(hostStr, out var h) ? h : gameServer.m_SteamID;
+            Debug.Log($"[SteamLobby] Игра уже идёт, возвращаемся. Хост: {host}");
+            OnRejoinAvailable?.Invoke(host);
+        }
     }
 
     void OnChatUpdate(LobbyChatUpdate_t p)
