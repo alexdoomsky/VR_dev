@@ -1,4 +1,3 @@
-
 using UnityEngine;
 
 public class TankShootingExercise : MonoBehaviour
@@ -59,6 +58,9 @@ public class TankShootingExercise : MonoBehaviour
     // Въезд в общую зону: только показываем описание.
     public void NotifyExerciseZoneEntered()
     {
+        if (ExerciseNet.IsClientOnly)
+            return;   // онлайн упражнение ведёт хост
+
         if (state != ExerciseState.Inactive)
             return;
 
@@ -78,6 +80,7 @@ public class TankShootingExercise : MonoBehaviour
         exerciseInstance = null;
 
         tablet?.ShowExercise(exerciseData);
+        ExerciseNet.ServerPhase(ExercisePhase.Preparing, 0, 0, false);
 
         Debug.Log(
             "[TankShootingExercise] Показано описание упражнения. " +
@@ -88,6 +91,9 @@ public class TankShootingExercise : MonoBehaviour
     // Выезд из общей зоны.
     public void NotifyExerciseZoneExited()
     {
+        if (ExerciseNet.IsClientOnly)
+            return;
+
         if (state == ExerciseState.Preparing)
         {
             CancelPreparation();
@@ -107,6 +113,9 @@ public class TankShootingExercise : MonoBehaviour
     // Въезд на огневую позицию: фактический запуск.
     public void NotifyStartZoneEntered()
     {
+        if (ExerciseNet.IsClientOnly)
+            return;
+
         if (state != ExerciseState.Preparing)
             return;
 
@@ -129,13 +138,18 @@ public class TankShootingExercise : MonoBehaviour
 
         Debug.Log("[TankShootingExercise] Запуск движения NPC.");
 
-        foreach (SplineTankMovement npc in npcTanks)
+        for (int i = 0; i < npcTanks.Length; i++)
         {
+            SplineTankMovement npc = npcTanks[i];
+
             if (npc == null)
                 continue;
 
             npc.StartMoving(sharedStartDelay);
+            ExerciseNet.ServerNpcStarted(i, sharedStartDelay + npc.IndividualStartDelay);
         }
+
+        ExerciseNet.ServerPhase(ExercisePhase.Running, 0, 0, false);
 
         CheckCompletion();
     }
@@ -150,6 +164,7 @@ public class TankShootingExercise : MonoBehaviour
         exerciseInstance = null;
 
         tablet?.ShowExerciseList();
+        ExerciseNet.ServerPhase(ExercisePhase.Inactive, 0, 0, false);
 
         Debug.Log(
             "[TankShootingExercise] Подготовка отменена. " +
@@ -163,6 +178,8 @@ public class TankShootingExercise : MonoBehaviour
             return;
 
         destroyedCount++;
+        ExerciseNet.ServerNpcDestroyed(System.Array.IndexOf(npcTanks, npc), npc.CurrentDistance);
+        ExerciseNet.ServerCounters(destroyedCount, escapedCount);
 
         Debug.Log(
             $"[TankShootingExercise] NPC уничтожен. " +
@@ -178,6 +195,8 @@ public class TankShootingExercise : MonoBehaviour
             return;
 
         escapedCount++;
+        ExerciseNet.ServerNpcEscaped(System.Array.IndexOf(npcTanks, npc));
+        ExerciseNet.ServerCounters(destroyedCount, escapedCount);
 
         Debug.Log(
             $"[TankShootingExercise] NPC сбежал. " +
@@ -218,8 +237,10 @@ public class TankShootingExercise : MonoBehaviour
         state = ExerciseState.Finished;
 
         // Все оставшиеся живые NPC считаются сбежавшими.
-        foreach (SplineTankMovement npc in npcTanks)
+        for (int i = 0; i < npcTanks.Length; i++)
         {
+            SplineTankMovement npc = npcTanks[i];
+
             if (npc == null)
                 continue;
 
@@ -227,6 +248,7 @@ public class TankShootingExercise : MonoBehaviour
             {
                 npc.MarkEscaped();
                 escapedCount++;
+                ExerciseNet.ServerNpcEscaped(i);
             }
         }
 
@@ -253,12 +275,89 @@ public class TankShootingExercise : MonoBehaviour
             }
         }
 
+        ExerciseNet.ServerPhase(ExercisePhase.Finished, destroyedCount, escapedCount, earlyExit);
+
         Debug.Log(
             $"[TankShootingExercise] Упражнение завершено. " +
             $"Досрочно: {earlyExit}, " +
             $"уничтожено: {destroyedCount}, " +
             $"сбежало: {escapedCount}"
         );
+    }
+
+    // ======== Сеть ========
+
+    private bool clientViewReady;
+
+    // Вызывается кнопкой «Прервать» (через ExerciseNet) на хосте.
+    public bool TryAbort()
+    {
+        if (state != ExerciseState.Running)
+            return false;
+
+        FinishExercise(true);
+        return true;
+    }
+
+    // VR-клиент: повторяем фазы на своём планшете теми же вызовами, что и хост.
+    public void ClientApplyPhase(ExercisePhase phase, int destroyed, int escaped, bool early)
+    {
+        switch (phase)
+        {
+            case ExercisePhase.Preparing:
+                exerciseInstance = null;
+                tablet?.ShowExercise(exerciseData);
+                break;
+
+            case ExercisePhase.Inactive:
+                tablet?.ShowExerciseList();
+                break;
+
+            case ExercisePhase.Finished:
+                exerciseInstance = new ExerciseInstance(exerciseData);
+                exerciseInstance.Finish(destroyed);
+
+                if (early && earlyExitPagePrefab != null)
+                    tablet?.ShowPage(earlyExitPagePrefab);
+                else
+                    tablet?.ShowExerciseResult(exerciseInstance);
+                break;
+        }
+    }
+
+    // VR-клиент: NPC становятся «зеркалами» и едут по формуле от серверного времени.
+    private void Update()
+    {
+        ExerciseNet net = ExerciseNet.Instance;
+
+        if (net == null || net.isServer)
+            return;   // офлайн или хост: работает обычная логика
+
+        if (!clientViewReady)
+        {
+            foreach (SplineTankMovement npc in npcTanks)
+            {
+                if (npc != null)
+                    npc.SetPuppet(true);
+            }
+
+            clientViewReady = true;
+        }
+
+        for (int i = 0; i < npcTanks.Length; i++)
+        {
+            SplineTankMovement npc = npcTanks[i];
+
+            if (npc == null || !net.TryGetNpc(i, out NpcNetState s))
+                continue;
+
+            if (s.destroyed)
+                npc.PuppetApplyDestroyed(s.frozenDistance);
+            else if (s.escaped)
+                npc.PuppetApplyEscaped();
+            else if (s.started)
+                npc.PuppetSetDistance(net.NpcDistance(s, npc.Speed));
+        }
     }
 
     private bool HasNPCs()

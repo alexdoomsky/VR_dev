@@ -12,6 +12,7 @@ GameObject:
   - component: {fileID: 995955461629886568}
   - component: {fileID: 2344767750013108641}
   - component: {fileID: 6044019863441308166}
+  - component: {fileID: 7455643141209789049}
   m_Layer: 0
   m_Name: TankLink
   m_TagString: Untagged
@@ -126,3 +127,18 @@ MonoBehaviour:
   useLocalTransformOnly: 0
   ownerChangeIndicator: 1
   receivedStatesCounter: 0
+--- !u!114 &7455643141209789049
+MonoBehaviour:
+  m_ObjectHideFlags: 0
+  m_CorrespondingSourceObject: {fileID: 0}
+  m_PrefabInstance: {fileID: 0}
+  m_PrefabAsset: {fileID: 0}
+  m_GameObject: {fileID: 8138125763129272082}
+  m_Enabled: 1
+  m_EditorHideFlags: 0
+  m_Script: {fileID: 11500000, guid: b28066ee8bec2ca478072219c00952d0, type: 3}
+  m_Name: 
+  m_EditorClassIdentifier: Assembly-CSharp::ExerciseNet
+  syncDirection: 0
+  syncMode: 0
+  syncInterval: 0

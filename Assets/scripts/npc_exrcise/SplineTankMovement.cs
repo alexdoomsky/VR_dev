@@ -1,4 +1,3 @@
-
 using System;
 using UnityEngine;
 using UnityEngine.Splines;
@@ -46,10 +45,17 @@ public class SplineTankMovement : MonoBehaviour
     private bool isEscaped;
 
     private float delayTimer;
+    private bool puppet;   // true у VR-клиента: сам NPC ничего не решает
 
     public bool IsDestroyed => isDestroyed;
     public bool IsEscaped => isEscaped;
     public bool IsMoving => isMoving;
+
+    // Для сети: у клиента позицию считает формула от серверного времени
+    public float Speed => speed;
+    public float TotalLength => totalLength;
+    public float CurrentDistance => currentDistance;
+    public float IndividualStartDelay => individualStartDelay;
 
     public event Action<SplineTankMovement> OnDestroyed;
     public event Action<SplineTankMovement> OnEscaped;
@@ -79,6 +85,9 @@ public class SplineTankMovement : MonoBehaviour
 
     private void Update()
     {
+        if (puppet)
+            return;
+
         if (isDestroyed || isEscaped)
             return;
 
@@ -165,6 +174,54 @@ public class SplineTankMovement : MonoBehaviour
         StopMoving();
 
         OnEscaped?.Invoke(this);
+    }
+
+    // ---- Сетевое «зеркало» (клиент): всё приходит от сервера, события не вызываются ----
+    public void SetPuppet(bool value)
+    {
+        puppet = value;
+        if (value)
+            StopMoving();
+    }
+
+    public void PuppetSetDistance(float distance)
+    {
+        if (puppet == false || isDestroyed || isEscaped)
+            return;
+
+        if (points == null || points.Length == 0)
+            return;
+
+        currentDistance = Mathf.Clamp(distance, 0f, totalLength);
+        UpdateTransform();
+    }
+
+    public void PuppetApplyDestroyed(float distance)
+    {
+        if (isDestroyed)
+            return;
+
+        if (points != null && points.Length > 0)
+        {
+            currentDistance = Mathf.Clamp(distance, 0f, totalLength);
+            UpdateTransform();
+        }
+
+        isDestroyed = true;
+
+        if (normalVisual != null)
+            normalVisual.SetActive(false);
+
+        if (destroyedVisual != null)
+            destroyedVisual.SetActive(true);
+    }
+
+    public void PuppetApplyEscaped()
+    {
+        if (isDestroyed || isEscaped)
+            return;
+
+        isEscaped = true;
     }
 
     [ContextMenu("Test/Destroy NPC")]
