@@ -78,7 +78,8 @@ public class SessionService : MonoBehaviour
     }
 
     // Кнопка «Старт» у владельца лобби
-    public void HostGame() => SteamLobbyService.I.StartGame();
+    // null = игра запущена, иначе текст, почему нельзя начать
+    public string HostGame() => SteamLobbyService.I.StartGame();
 
     void OnGameStart(ulong hostSteamId)
     {

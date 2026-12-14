@@ -280,7 +280,12 @@ public class LobbyScreen : MonoBehaviour
     void OnStartPressed()
     {
         if (!lobby.AllReady()) return;
-        SessionService.I.HostGame();
+        string err = SessionService.I.HostGame();
+        if (err != null)
+        {
+            lblStatus.text = err;   // остаёмся в лобби, а не вылетаем в меню
+            return;
+        }
         gameObject.SetActive(false);
     }
 

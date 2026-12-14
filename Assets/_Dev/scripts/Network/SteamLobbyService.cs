@@ -18,6 +18,9 @@ public class SteamLobbyService : MonoBehaviour
     [Tooltip("Не пускать в лобби игрока с той же платформой (ПК+ПК, VR+VR)")]
     [SerializeField] bool enforceDifferentPlatforms = true;
 
+    [Tooltip("Хостом сессии всегда становится игрок на ПК, независимо от того, кто создал лобби")]
+    [SerializeField] bool hostMustBePc = true;
+
     // ── Состояние ──
     public CSteamID LobbyId { get; private set; }
     public bool InLobby => LobbyId.IsValid() && LobbyId != CSteamID.Nil;
@@ -202,16 +205,34 @@ public class SteamLobbyService : MonoBehaviour
         SteamMatchmaking.SendLobbyChatMsg(LobbyId, bytes, bytes.Length);
     }
 
-    // Запустить игру (только хост)
-    public void StartGame()
+    // Запустить игру (только владелец лобби). Возвращает null при успехе, иначе текст ошибки.
+    // Хостом сессии (Mirror) становится игрок на ПК, даже если лобби создал VR-игрок.
+    public string StartGame()
     {
-        if (!IsHost || !InLobby) return;
-        var me = SteamUser.GetSteamID();
+        if (!IsHost || !InLobby) return "Запускать игру может только владелец лобби.";
 
-        // Эти данные нужны вернувшемуся клиенту, чтобы сразу зайти в идущую игру
-        SteamMatchmaking.SetLobbyData(LobbyId, KEY_HOST, me.m_SteamID.ToString());
+        CSteamID sessionHost = SteamUser.GetSteamID();
+
+        if (hostMustBePc)
+        {
+            bool found = false;
+            foreach (var m in Members)
+            {
+                if (string.Equals(GetMemberPlatform(m), "PC", StringComparison.OrdinalIgnoreCase))
+                {
+                    sessionHost = m;
+                    found = true;
+                    break;
+                }
+            }
+            if (!found) return "В лобби нет игрока на ПК: хостом игры должен быть ПК.";
+        }
+
+        // Эти данные нужны и клиенту, и вернувшемуся после вылета игроку
+        SteamMatchmaking.SetLobbyData(LobbyId, KEY_HOST, sessionHost.m_SteamID.ToString());
         SteamMatchmaking.SetLobbyData(LobbyId, KEY_INGAME, "1");
-        SteamMatchmaking.SetLobbyGameServer(LobbyId, 0, 0, me);
+        SteamMatchmaking.SetLobbyGameServer(LobbyId, 0, 0, sessionHost);
+        return null;
     }
 
     public void OpenInviteOverlay()
@@ -328,8 +349,9 @@ public class SteamLobbyService : MonoBehaviour
             }
         }
 
-        // Клиент запоминает лобби: если игра вылетит, при следующем запуске предложим вернуться
-        if (!IsHost)
+        // VR-игрок (он же клиент сессии) запоминает лобби, даже если сам его создал:
+        // если игра вылетит, при следующем запуске предложим вернуться
+        if (GameSettings.IsVR)
         {
             PlayerPrefs.SetString(PREF_LAST_LOBBY, LobbyId.m_SteamID.ToString());
             PlayerPrefs.Save();
@@ -338,8 +360,9 @@ public class SteamLobbyService : MonoBehaviour
         OnJoined?.Invoke(true, "");
 
         // Игра в этом лобби уже идёт: сразу подключаемся (реконнект после вылета)
-        if (!IsHost && SteamMatchmaking.GetLobbyData(LobbyId, KEY_INGAME) == "1"
-            && ulong.TryParse(SteamMatchmaking.GetLobbyData(LobbyId, KEY_HOST), out var host) && host != 0)
+        if (SteamMatchmaking.GetLobbyData(LobbyId, KEY_INGAME) == "1"
+            && ulong.TryParse(SteamMatchmaking.GetLobbyData(LobbyId, KEY_HOST), out var host)
+            && host != 0 && host != SteamUser.GetSteamID().m_SteamID)
         {
             Debug.Log($"[SteamLobby] Игра уже идёт, возвращаемся к хосту {host}");
             OnGameStart?.Invoke(host);
