@@ -15,14 +15,14 @@ public class ExerciseInstance
 
     public void RegisterHit()
     {
-        HitCount++;
+        HitCount++
     }
 
     public void Reset()
     {
         HitCount = 0;
         IsFinished = false;
-    }
+    }}
 
     public void Finish()
     {
@@ -34,4 +34,4 @@ public class ExerciseInstance
         HitCount = finalHitCount;
         IsFinished = true;
     }
-}
+
