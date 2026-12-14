@@ -1,86 +1,82 @@
-using System.Collections;
+﻿using System.Collections;
 using System.Collections.Generic;
 using UnityEngine;
 using UnityEngine.UI;
 using TMPro;
 using Steamworks;
 
+// Open() вызывается ПОСЛЕ выбора платформы (MainMenu.Launch).
+// Что делает Open():
+//   1) уже есть приглашение из Steam (PendingLobby)  -> входим в то лобби;
+//   2) есть прерванная игра (вылет)                  -> спрашиваем «Вернуться?» (rejoinPanel);
+//   3) иначе                                         -> создаём своё лобби.
 public class LobbyScreen : MonoBehaviour
 {
-    [Header("����� �������")]
-    [SerializeField] PlayerSlotUI slotA;           // ��
-    [SerializeField] PlayerSlotUI slotB;           // �������
+    [Header("Слоты игроков")]
+    [SerializeField] PlayerSlotUI slotA;           // ты
+    [SerializeField] PlayerSlotUI slotB;           // партнёр
 
-    [Header("������ ������")]
+    [Header("Список друзей")]
     [SerializeField] Transform friendListRoot;
     [SerializeField] FriendRowUI friendRowPrefab;
 
-    [Header("������")]
+    [Header("Кнопки")]
     [SerializeField] Button btnReady;
     [SerializeField] Button btnInvite;
     [SerializeField] Button btnStart;
     [SerializeField] Button btnLeave;
     [SerializeField] TMP_Text lblStatus;
     [SerializeField] TMP_Text lblHint;
-    private bool subscribed;
+
+    [Header("Возврат в прерванную игру (панель с двумя кнопками)")]
+    [Tooltip("Если не назначено, возврат произойдёт автоматически, без вопроса")]
+    [SerializeField] GameObject rejoinPanel;
+    [SerializeField] Button btnRejoinYes;
+    [SerializeField] Button btnRejoinNo;
+
+    bool subscribed;
     SteamLobbyService lobby;
     bool myReady;
+    bool joiningExisting;   // сейчас пытаемся войти в уже существующее лобби (возврат)
     readonly List<FriendRowUI> friendRows = new();
     public System.Action OnReturnToMenu;
 
     private void Awake()
     {
-        // �� ��������� ������ ������� Awake.
-        // ������� LobbyScreen ����� Inspector.
-
+        // Не отключаем объект изнутри Awake. Выключи LobbyScreen через Inspector.
         if (!ValidateUI())
         {
-            Debug.LogError(
-                "[LobbyScreen] �� ��� UI-���� ��������� � Inspector.",
-                this
-            );
+            Debug.LogError("[LobbyScreen] Не все UI-поля назначены в Inspector.", this);
             return;
         }
 
         BindLobby();
     }
+
     private bool ValidateUI()
     {
         bool ok =
-            slotA != null &&
-            slotB != null &&
-            friendListRoot != null &&
-            friendRowPrefab != null &&
-            btnReady != null &&
-            btnInvite != null &&
-            btnStart != null &&
-            btnLeave != null &&
-            lblStatus != null &&
-            lblHint != null;
+            slotA != null && slotB != null &&
+            friendListRoot != null && friendRowPrefab != null &&
+            btnReady != null && btnInvite != null && btnStart != null && btnLeave != null &&
+            lblStatus != null && lblHint != null;
 
         if (!ok)
             Debug.LogError(
-                "[LobbyScreen] ������� SlotA, SlotB, FriendListRoot, " +
-                "FriendRowPrefab, ������ � TMP-������ � Inspector.",
-                this
-            );
+                "[LobbyScreen] Проверь SlotA, SlotB, FriendListRoot, " +
+                "FriendRowPrefab, кнопки и TMP-тексты в Inspector.", this);
 
         return ok;
     }
 
     private bool BindLobby()
     {
-        // ������ ��� ��� �� ������������ �� ����� Awake.
         if (lobby == null)
             lobby = SteamLobbyService.I;
 
         if (lobby == null)
         {
-            Debug.LogError(
-                "[LobbyScreen] SteamLobbyService.I == null. " +
-                "������� Bootstrap � ������� ������������� Steam.",
-                this
-            );
+            Debug.LogError("[LobbyScreen] SteamLobbyService.I == null. Проверь Bootstrap и порядок инициализации Steam.", this);
             return false;
         }
 
@@ -95,10 +91,13 @@ public class LobbyScreen : MonoBehaviour
         btnInvite.onClick.AddListener(OnInvitePressed);
         btnStart.onClick.AddListener(OnStartPressed);
         btnLeave.onClick.AddListener(OnLeavePressed);
+        if (btnRejoinYes) btnRejoinYes.onClick.AddListener(DoRejoin);
+        if (btnRejoinNo) btnRejoinNo.onClick.AddListener(DeclineRejoin);
 
         subscribed = true;
         return true;
     }
+
     private void OnDestroy()
     {
         if (lobby != null && subscribed)
@@ -107,77 +106,22 @@ public class LobbyScreen : MonoBehaviour
             lobby.OnMembersChanged -= Refresh;
             lobby.OnPartnerLeft -= OnPartnerLeft;
 
-            if (btnReady != null)
-                btnReady.onClick.RemoveListener(ToggleReady);
-
-            if (btnInvite != null)
-                btnInvite.onClick.RemoveListener(OnInvitePressed);
-
-            if (btnStart != null)
-                btnStart.onClick.RemoveListener(OnStartPressed);
-
-            if (btnLeave != null)
-                btnLeave.onClick.RemoveListener(OnLeavePressed);
+            if (btnReady != null) btnReady.onClick.RemoveListener(ToggleReady);
+            if (btnInvite != null) btnInvite.onClick.RemoveListener(OnInvitePressed);
+            if (btnStart != null) btnStart.onClick.RemoveListener(OnStartPressed);
+            if (btnLeave != null) btnLeave.onClick.RemoveListener(OnLeavePressed);
+            if (btnRejoinYes != null) btnRejoinYes.onClick.RemoveListener(DoRejoin);
+            if (btnRejoinNo != null) btnRejoinNo.onClick.RemoveListener(DeclineRejoin);
         }
     }
+
     private void OnInvitePressed()
     {
         if (lobby != null)
             lobby.OpenInviteOverlay();
     }
 
-    private void LoadSteamAvatar(CSteamID steamId, RawImage target)
-    {
-        if (target == null || steamId == CSteamID.Nil)
-            return;
-
-        int avatarHandle = SteamFriends.GetLargeFriendAvatar(steamId);
-
-        // Steam ��� ��������� ������
-        if (avatarHandle == -1)
-            return;
-
-        // ������ ����������
-        if (avatarHandle == 0)
-        {
-            Debug.LogWarning(
-                $"[LobbyUI] ������ ���������� ��� SteamID={steamId.m_SteamID}"
-            );
-            return;
-        }
-
-        bool success = SteamUtils.GetImageSize(
-            avatarHandle,
-            out uint width,
-            out uint height
-        );
-
-        if (!success || width == 0 || height == 0)
-            return;
-
-        byte[] imageData = new byte[width * height * 4];
-
-        success = SteamUtils.GetImageRGBA(
-            avatarHandle,
-            imageData,
-            imageData.Length
-        );
-
-        if (!success)
-            return;
-
-        Texture2D texture = new Texture2D(
-            (int)width,
-            (int)height,
-            TextureFormat.RGBA32,
-            false
-        );
-
-        texture.LoadRawTextureData(imageData);
-        texture.Apply();
-
-        target.texture = texture;
-    }
+    // ════════════ Открытие экрана (платформа уже выбрана) ════════════
 
     public void Open()
     {
@@ -186,91 +130,138 @@ public class LobbyScreen : MonoBehaviour
 
         if (!BindLobby())
         {
-            lblStatus.text = "������: Steam-������ �� �����.";
+            lblStatus.text = "Ошибка: Steam-сервис не готов.";
             return;
         }
 
         gameObject.SetActive(true);
+        lobby.PlatformChosen = true;   // с этого момента приглашения принимаются сразу
 
         myReady = false;
-        lblStatus.text = "������ �����...";
+        joiningExisting = false;
         btnStart.gameObject.SetActive(false);
-
+        if (rejoinPanel) rejoinPanel.SetActive(false);
         SetReady(false);
 
-        lobby.CreateLobby();
+        if (lobby.InLobby)
+        {
+            // Уже в лобби: НЕ создаём второе, просто синхронизируем данные (платформа теперь известна)
+            OnJoined(true, "");
+        }
+        else if (lobby.HasPendingJoin)
+        {
+            lblStatus.text = "Подключаемся к лобби друга...";
+            joiningExisting = true;
+            lobby.JoinPending();
+        }
+        else if (lobby.HasRejoinCandidate)
+        {
+            AskRejoin();
+        }
+        else
+        {
+            StartOwnLobby();
+        }
+
         StartCoroutine(LoadFriends());
     }
 
-    private void OnJoined(bool ok, string err)
+    void StartOwnLobby()
     {
-        Debug.Log(
-        $"[LobbyScreen] OnJoined: ok={ok}, error={err}"
-    );
+        joiningExisting = false;
+        lblStatus.text = "Создаём лобби...";
+        lobby.CreateLobby();
+    }
 
-        if (!ok)
+    void AskRejoin()
+    {
+        if (!rejoinPanel || !btnRejoinYes || !btnRejoinNo)
         {
-            Debug.LogError(
-                $"[LobbyScreen] �� ������� ����� � �����: {err}"
-            );
-
-            if (lblStatus != null)
-                lblStatus.text = $"������ �����: {err}";
-
+            Debug.LogWarning("[LobbyScreen] Панель возврата не назначена: возвращаемся автоматически.");
+            DoRejoin();
             return;
         }
+
+        lblStatus.text = "Найдена прерванная игра";
+        rejoinPanel.SetActive(true);
+    }
+
+    void DoRejoin()
+    {
+        if (rejoinPanel) rejoinPanel.SetActive(false);
+        joiningExisting = true;
+        lblStatus.text = "Возвращаемся в игру...";
+        lobby.RejoinLast();
+    }
+
+    void DeclineRejoin()
+    {
+        if (rejoinPanel) rejoinPanel.SetActive(false);
+        lobby.DeclineRejoin();
+        StartOwnLobby();
+    }
+
+    // ════════════ События лобби ════════════
+
+    private void OnJoined(bool ok, string err)
+    {
+        Debug.Log($"[LobbyScreen] OnJoined: ok={ok}, error={err}");
 
         if (lblStatus == null || lblHint == null)
         {
-            Debug.LogError(
-                "[LobbyScreen] �� ��������� LblStatus ��� LblHint.",
-                this
-            );
+            Debug.LogError("[LobbyScreen] Не назначены LblStatus или LblHint.", this);
             return;
         }
 
         if (!ok)
         {
-            lblStatus.text = "������: " + err;
+            // Не получилось вернуться (лобби закрыто): тихо создаём своё
+            if (joiningExisting && !lobby.HasPendingJoin && !lobby.InLobby && string.IsNullOrEmpty(PendingErrorText(err)))
+            {
+                StartOwnLobby();
+                return;
+            }
+
+            joiningExisting = false;
+            lblStatus.text = $"Ошибка входа: {err}";
             return;
         }
+
+        joiningExisting = false;
 
         if (lobby == null)
         {
-            lblStatus.text = "������: Steam-������ ����������.";
+            lblStatus.text = "Ошибка: Steam-сервис недоступен.";
             return;
         }
 
-        lblStatus.text = lobby.IsHost
-            ? "����� �������"
-            : "�� ����� � �����";
+        lblStatus.text = lobby.IsHost ? "Лобби создано" : "Вы вошли в лобби";
 
         lobby.SetMyData(GameSettings.Mode.ToString(), false);
-
-        lblHint.text =
-            "������� ������������ ��� �������� ����� �� ������.";
+        lblHint.text = "Нажмите «Пригласить» или выберите друга из списка.";
 
         Refresh();
     }
+
+    // Ошибки, которые надо показать игроку (например, занята платформа), а не прятать за новым лобби
+    static string PendingErrorText(string err) =>
+        !string.IsNullOrEmpty(err) && err.Contains("платформ") ? err : "";
+
     void Refresh()
     {
+        if (lobby == null) return;
+
         var members = lobby.Members;
-        var me = SteamUser.GetSteamID();
 
         CSteamID idA = members.Count > 0 ? members[0] : CSteamID.Nil;
         CSteamID idB = members.Count > 1 ? members[1] : CSteamID.Nil;
 
         slotA.SetPlayer(idA, lobby.GetMemberPlatform(idA), lobby.GetMemberReady(idA));
         slotB.SetPlayer(idB, lobby.GetMemberPlatform(idB), lobby.GetMemberReady(idB));
-        Debug.Log(
-    $"[LobbyUI] Members={members.Count}, " +
-    $"SlotA SteamID={idA.m_SteamID}, " +
-    $"Local SteamID={SteamUser.GetSteamID().m_SteamID}");
-     
 
         bool partner = members.Count >= 2;
         btnStart.gameObject.SetActive(lobby.IsHost && lobby.AllReady());
-        lblHint.text = partner ? "" : "������� ������� ������...";
+        lblHint.text = partner ? "" : "Ожидаем второго игрока...";
     }
 
     void ToggleReady()
@@ -283,7 +274,7 @@ public class LobbyScreen : MonoBehaviour
 
     void SetReady(bool r)
     {
-        btnReady.GetComponentInChildren<TMP_Text>().text = r ? "�� �����" : "�����";
+        btnReady.GetComponentInChildren<TMP_Text>().text = r ? "Не готов" : "Готов";
     }
 
     void OnStartPressed()
@@ -296,9 +287,14 @@ public class LobbyScreen : MonoBehaviour
     void OnLeavePressed()
     {
         if (lobby != null)
+        {
             lobby.LeaveLobby();
+            lobby.PlatformChosen = false;   // вернулись к выбору платформы
+        }
 
         myReady = false;
+        joiningExisting = false;
+        if (rejoinPanel) rejoinPanel.SetActive(false);
 
         gameObject.SetActive(false);
         OnReturnToMenu?.Invoke();
@@ -306,27 +302,25 @@ public class LobbyScreen : MonoBehaviour
 
     void OnPartnerLeft()
     {
-        lblStatus.text = "������� �����";
+        lblStatus.text = "Партнёр вышел";
         Refresh();
     }
 
-    // ?? ������ ������ ?????????????????????????????????????????
+    // ── Список друзей ──
     IEnumerator LoadFriends()
     {
-        // �������� ������ ������
-        foreach (var r in friendRows) Destroy(r.gameObject);
+        foreach (var r in friendRows) if (r) Destroy(r.gameObject);
         friendRows.Clear();
 
         int count = SteamFriends.GetFriendCount(EFriendFlags.k_EFriendFlagImmediate);
         for (int i = 0; i < count; i++)
         {
             var id = SteamFriends.GetFriendByIndex(i, EFriendFlags.k_EFriendFlagImmediate);
-            var state = SteamFriends.GetFriendPersonaState(id);
-    
+
             var row = Instantiate(friendRowPrefab, friendListRoot);
             row.Set(id, () => lobby.InviteFriend(id));
             friendRows.Add(row);
-            yield return null;    // �� ������ �� �� ���� ����
+            yield return null;    // не грузим всё за один кадр
         }
     }
 }

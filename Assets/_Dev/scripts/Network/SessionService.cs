@@ -35,6 +35,8 @@ public class SessionService : MonoBehaviour
     [SerializeField] float hostWaitTimeout = 90f;
     [SerializeField] float connectTimeout = 30f;
     [SerializeField] float partnerTimeout = 120f;     // первый вход в игру
+    [Tooltip("Хост = ПК, клиент = VR. Выключи для тестов в одиночку.")]
+    [SerializeField] bool enforcePlatforms = true;
 
     [Header("Реконнект")]
     [Tooltip("Сколько хост ждёт вернувшегося партнёра, прежде чем выйти в меню")]
@@ -48,6 +50,8 @@ public class SessionService : MonoBehaviour
     bool inGame, waitOk, reconnectOk;
     ulong curHostId;
     GUIStyle overlayStyle;
+
+    public bool InGame => inGame;
 
     void Awake()
     {
@@ -105,6 +109,12 @@ public class SessionService : MonoBehaviour
         if (!net) { LeaveSession("NetworkManager не найден: проверь префаб NetworkRoot"); yield break; }
         if (isHost && !linkPrefab) { LeaveSession("В SessionService не назначен префаб TankLink"); yield break; }
 
+        if (enforcePlatforms)
+        {
+            if (isHost && GameSettings.IsVR) { LeaveSession("Хостом должен быть игрок на ПК"); yield break; }
+            if (!isHost && !GameSettings.IsVR) { LeaveSession("Клиентом должен быть VR-игрок"); yield break; }
+        }
+
         // 1. Своя сцена
         yield return SceneManager.LoadSceneAsync(GameSettings.IsVR ? vrScene : pcScene);
         if (!string.IsNullOrEmpty(levelScene))
@@ -127,14 +137,17 @@ public class SessionService : MonoBehaviour
         }
         else
         {
-            yield return Wait(() => SteamLobbyService.I.IsHostUp(hostId), hostWaitTimeout);
+            yield return Wait(() => SteamLobbyService.I.IsHostUp(hostId) || HostGone(hostId), hostWaitTimeout);
+            if (HostGone(hostId)) { LeaveSession("Хост вышел из игры"); yield break; }
             if (!waitOk) { LeaveSession("Хост не запустил игру"); yield break; }
 
-            if (!ConnectOnce(hostId)) { LeaveSession("Не удалось подключиться к хосту"); yield break; }
-            yield return Wait(() => NetworkClient.isConnected, connectTimeout);
-            if (!waitOk) { LeaveSession("Не удалось подключиться к хосту"); yield break; }
+            if (!ConnectOnce(hostId)) { LeaveSession(ClientFailText(hostId, "Не удалось подключиться к хосту")); yield break; }
+            yield return Wait(() => NetworkClient.isConnected || HostGone(hostId), connectTimeout);
+            if (!waitOk || !NetworkClient.isConnected) { LeaveSession(ClientFailText(hostId, "Не удалось подключиться к хосту")); yield break; }
 
-            yield return Wait(() => TankLink.Instance != null, connectTimeout);
+            // Если связь оборвалась уже здесь, дальше её подхватит ClientLoop (переподключение)
+            yield return Wait(() => TankLink.Instance != null || !NetworkClient.isConnected || HostGone(hostId), connectTimeout);
+            if (HostGone(hostId)) { LeaveSession("Хост вышел из игры"); yield break; }
             if (!waitOk) { LeaveSession("Связь с танком не установлена"); yield break; }
 
             yield return ClientLoop(hostId);
@@ -183,10 +196,12 @@ public class SessionService : MonoBehaviour
         {
             if (!NetworkClient.isConnected)
             {
+                if (HostGone(hostId)) { LeaveSession("Хост вышел из игры"); yield break; }
+
                 yield return ClientReconnect(hostId);
                 if (!reconnectOk)
                 {
-                    LeaveSession("Не удалось переподключиться к хосту");
+                    LeaveSession(ClientFailText(hostId, "Не удалось переподключиться к хосту"));
                     yield break;
                 }
             }
@@ -202,6 +217,7 @@ public class SessionService : MonoBehaviour
 
         while (Time.unscaledTime < deadline)
         {
+            if (HostGone(hostId)) break;   // хоста в лобби нет: смысла повторять нет
             attempt++;
             SetStatus($"Связь потеряна. Переподключение (попытка {attempt})...");
 
@@ -245,6 +261,18 @@ public class SessionService : MonoBehaviour
         Debug.Log("[Session] TankLink заспавнен");
     }
 
+    // Хост уже не в Steam-лобби (вышел или вылетел). Если мы сами не в лобби, считаем, что не знаем.
+    static bool HostGone(ulong hostId)
+    {
+        var l = SteamLobbyService.I;
+        if (!l || !l.InLobby) return false;
+        return !l.Members.Contains(new CSteamID(hostId));
+    }
+
+    // Если хост ушёл, говорим об этом прямо, а не «не удалось подключиться»
+    static string ClientFailText(ulong hostId, string fallback) =>
+        HostGone(hostId) ? "Хост вышел из игры" : fallback;
+
     IEnumerator Wait(Func<bool> condition, float timeout)
     {
         waitOk = false;
@@ -269,6 +297,13 @@ public class SessionService : MonoBehaviour
         curHostId = 0;
         SetStatus(null);
 
+        // Сначала выходим из лобби: партнёр узнаёт об уходе хоста вместе с разрывом связи
+        if (SteamLobbyService.I)
+        {
+            SteamLobbyService.I.LeaveLobby();
+            SteamLobbyService.I.PlatformChosen = false;   // в меню платформу выбирают заново
+        }
+
         var nm = NetworkManager.singleton;
         if (nm)
         {
@@ -277,8 +312,6 @@ public class SessionService : MonoBehaviour
             else if (NetworkServer.active) nm.StopServer();
         }
         NetPlayer.All.Clear();
-
-        if (SteamLobbyService.I) SteamLobbyService.I.LeaveLobby();
 
         MenuMessage = message;
         SceneManager.LoadScene(menuScene);

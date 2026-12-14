@@ -15,11 +15,25 @@ public class SteamLobbyService : MonoBehaviour
     const string KEY_VERSION = "version";    // защита от разных билдов
     const string PREF_LAST_LOBBY = "lastLobbyId";
 
+    [Tooltip("Не пускать в лобби игрока с той же платформой (ПК+ПК, VR+VR)")]
+    [SerializeField] bool enforceDifferentPlatforms = true;
+
     // ── Состояние ──
     public CSteamID LobbyId { get; private set; }
     public bool InLobby => LobbyId.IsValid() && LobbyId != CSteamID.Nil;
     public bool IsHost { get; private set; }
     public List<CSteamID> Members { get; } = new();
+
+    // Игрок выбрал платформу (LobbyScreen.Open ставит true, выход в меню сбрасывает).
+    // Пока false, приглашения из Steam НЕ принимаются сразу, а ждут в PendingLobby.
+    public bool PlatformChosen { get; set; }
+
+    // Лобби, куда позвали (приглашение / запуск из Steam), но платформа ещё не выбрана
+    public CSteamID PendingLobby { get; private set; }
+    public bool HasPendingJoin => PendingLobby.IsValid() && PendingLobby != CSteamID.Nil;
+
+    // Есть сохранённое лобби с прерванной игрой (вылет клиента)
+    public bool HasRejoinCandidate => TryGetSavedLobby(out _);
 
     public event Action<bool, string> OnJoined;          // joined ok + error
     public event Action OnMembersChanged;
@@ -27,6 +41,7 @@ public class SteamLobbyService : MonoBehaviour
     public event Action<ulong> OnGameStart;              // hostSteamId
     public event Action OnPartnerLeft;                   // для UI лобби
     public event Action<ulong> OnMemberLeft;             // для SessionService: кто именно вышел
+    public event Action OnPendingJoin;                   // меню может показать «выберите платформу, чтобы войти»
 
     // ── Колбэки Steam ──
     Callback<LobbyDataUpdate_t> cbDataUpdate;
@@ -56,33 +71,78 @@ public class SteamLobbyService : MonoBehaviour
 
     void Start()
     {
-        // Клиент мог вылететь посреди игры: пробуем вернуться в прошлое лобби
-        if (I == this && SteamManager.Initialized) TryRejoinLast();
+        if (I != this) return;
+
+        // Игру запустили из Steam по приглашению: Steam передаёт "+connect_lobby <id>".
+        // Входим не сразу, а после выбора платформы.
+        var args = Environment.GetCommandLineArgs();
+        for (int i = 0; i < args.Length - 1; i++)
+        {
+            if (args[i] == "+connect_lobby" && ulong.TryParse(args[i + 1], out var id) && id != 0)
+            {
+                PendingLobby = new CSteamID(id);
+                OnPendingJoin?.Invoke();
+                break;
+            }
+        }
     }
 
-    // ════════════ Реконнект в лобби ════════════
+    // ════════════ Вход в лобби / возврат ════════════
 
-    public void TryRejoinLast(int tries = 5)
+    // Войти в лобби, куда звали (вызывается, когда платформа уже выбрана)
+    public void JoinPending()
     {
-        if (InLobby) return;
-        if (!ulong.TryParse(PlayerPrefs.GetString(PREF_LAST_LOBBY, ""), out var id) || id == 0) return;
-        rejoinTries = tries;
-        Debug.Log($"[SteamLobby] Пробуем вернуться в лобби {id}");
-        JoinLobby(new CSteamID(id));
+        if (!HasPendingJoin) return;
+        var id = PendingLobby;
+        PendingLobby = CSteamID.Nil;
+        SwitchTo(id);
     }
+
+    // Вернуться в сохранённое лобби (после вылета). Вызывать только по решению игрока.
+    public void RejoinLast(int tries = 5)
+    {
+        if (InLobby || !TryGetSavedLobby(out var id)) return;
+        rejoinTries = tries;
+        Debug.Log($"[SteamLobby] Возвращаемся в лобби {id.m_SteamID}");
+        JoinLobby(id);
+    }
+
+    // Игрок отказался возвращаться
+    public void DeclineRejoin() => ForgetLastLobby();
 
     void RetryRejoin()
     {
         if (InLobby || rejoinTries <= 0) return;
         rejoinTries--;
-        if (ulong.TryParse(PlayerPrefs.GetString(PREF_LAST_LOBBY, ""), out var id) && id != 0)
-            JoinLobby(new CSteamID(id));
+        if (TryGetSavedLobby(out var id)) JoinLobby(id);
+    }
+
+    static bool TryGetSavedLobby(out CSteamID id)
+    {
+        id = CSteamID.Nil;
+        if (!ulong.TryParse(PlayerPrefs.GetString(PREF_LAST_LOBBY, ""), out var v) || v == 0) return false;
+        id = new CSteamID(v);
+        return true;
     }
 
     static void ForgetLastLobby()
     {
         PlayerPrefs.DeleteKey(PREF_LAST_LOBBY);
         PlayerPrefs.Save();
+    }
+
+    void SwitchTo(CSteamID id)
+    {
+        if (InLobby) LeaveCurrent();
+        JoinLobby(id);
+    }
+
+    void LeaveCurrent()
+    {
+        SteamMatchmaking.LeaveLobby(LobbyId);
+        LobbyId = CSteamID.Nil;
+        Members.Clear();
+        IsHost = false;
     }
 
     // ════════════ API ════════════
@@ -118,16 +178,14 @@ public class SteamLobbyService : MonoBehaviour
         SteamMatchmaking.JoinLobby(id);
     }
 
-    // Осознанный выход: забываем лобби, чтобы не возвращаться в него автоматически
+    // Осознанный выход: забываем лобби и отложенные приглашения
     public void LeaveLobby()
     {
         ForgetLastLobby();
         rejoinTries = 0;
+        PendingLobby = CSteamID.Nil;
         if (!InLobby) return;
-        SteamMatchmaking.LeaveLobby(LobbyId);
-        LobbyId = CSteamID.Nil;
-        Members.Clear();
-        IsHost = false;
+        LeaveCurrent();
     }
 
     public void SetMyData(string platform, bool ready)
@@ -205,8 +263,24 @@ public class SteamLobbyService : MonoBehaviour
 
     void OnJoinRequested(GameLobbyJoinRequested_t p)
     {
-        if (InLobby) LeaveLobby();
-        JoinLobby(p.m_steamIDLobby);
+        // Идёт игра: приглашения не трогаем
+        if (SessionService.I && SessionService.I.InGame)
+        {
+            Debug.Log("[SteamLobby] Приглашение проигнорировано: идёт игра");
+            return;
+        }
+
+        // Платформа ещё не выбрана: запоминаем и ждём выбора
+        if (!PlatformChosen)
+        {
+            PendingLobby = p.m_steamIDLobby;
+            Debug.Log("[SteamLobby] Приглашение отложено до выбора платформы");
+            OnPendingJoin?.Invoke();
+            return;
+        }
+
+        PendingLobby = CSteamID.Nil;
+        SwitchTo(p.m_steamIDLobby);
     }
 
     void OnLobbyEnter(LobbyEnter_t p)
@@ -226,18 +300,35 @@ public class SteamLobbyService : MonoBehaviour
 
             rejoinTries = 0;
             ForgetLastLobby();
-            string error = $"Steam отказал во входе. Response={resp}";
-            Debug.LogError("[SteamLobby] " + error);
+            string error = resp == (uint)EChatRoomEnterResponse.k_EChatRoomEnterResponseDoesntExist
+                ? "Лобби больше не существует."
+                : $"Steam отказал во входе. Response={resp}";
+            Debug.LogWarning("[SteamLobby] " + error);
             OnJoined?.Invoke(false, error);
             return;
         }
 
         rejoinTries = 0;
         LobbyId = lobbyId;
-        IsHost = SteamMatchmaking.GetLobbyOwner(LobbyId) == SteamUser.GetSteamID();
+        var owner = SteamMatchmaking.GetLobbyOwner(LobbyId);
+        IsHost = owner == SteamUser.GetSteamID();
         RefreshMembers();
 
-        // Клиент запоминает лобби: если игра вылетит, при следующем запуске вернёмся сюда
+        // Запрет входа с одинаковой платформой (ПК+ПК, VR+VR)
+        if (!IsHost && enforceDifferentPlatforms)
+        {
+            string theirs = SteamMatchmaking.GetLobbyMemberData(LobbyId, owner, KEY_PLATFORM);
+            string mine = GameSettings.Mode.ToString();
+            if (!string.IsNullOrEmpty(theirs) && string.Equals(theirs, mine, StringComparison.OrdinalIgnoreCase))
+            {
+                LeaveCurrent();
+                ForgetLastLobby();
+                OnJoined?.Invoke(false, $"В этом лобби уже есть игрок на {theirs}. Выберите другую платформу.");
+                return;
+            }
+        }
+
+        // Клиент запоминает лобби: если игра вылетит, при следующем запуске предложим вернуться
         if (!IsHost)
         {
             PlayerPrefs.SetString(PREF_LAST_LOBBY, LobbyId.m_SteamID.ToString());
@@ -246,7 +337,7 @@ public class SteamLobbyService : MonoBehaviour
 
         OnJoined?.Invoke(true, "");
 
-        // Игра в этом лобби уже идёт: сразу подключаемся (это и есть реконнект после вылета)
+        // Игра в этом лобби уже идёт: сразу подключаемся (реконнект после вылета)
         if (!IsHost && SteamMatchmaking.GetLobbyData(LobbyId, KEY_INGAME) == "1"
             && ulong.TryParse(SteamMatchmaking.GetLobbyData(LobbyId, KEY_HOST), out var host) && host != 0)
         {
