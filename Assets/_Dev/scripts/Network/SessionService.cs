@@ -4,14 +4,23 @@ using Mirror;
 using Steamworks;
 using UnityEngine;
 using UnityEngine.SceneManagement;
-using UnityEngine.Serialization;
 
 // Порядок: Steam-лобби -> старт -> каждый грузит СВОЮ сцену -> хост (ПК) StartHost -> клиент (VR) StartClient
 // -> оба NetPlayer на месте -> хост спавнит TankLink (владелец = VR) -> игра.
+//
+// РЕКОННЕКТ:
+//  * Вылетел/отвалился VR-клиент  -> хост остаётся в игре, показывает «ждём партнёра», а когда клиент
+//    вернулся (тот же процесс или перезапуск через лобби), спавнит TankLink заново.
+//  * У клиента пропала связь      -> клиент сам пытается переподключиться (clientReconnectGrace).
+//  * Вылетел хост                 -> клиент уходит в меню (без хоста сессии нет).
 public class SessionService : MonoBehaviour
 {
     public static SessionService I { get; private set; }
     public static string MenuMessage;   // можно показать в меню после возврата
+
+    // Текст для HUD: «Партнёр отключился...», «Переподключение...». null/пусто = всё хорошо.
+    public static string Status { get; private set; }
+    public static event Action<string> OnStatusChanged;
 
     [Header("Сцены (все в Build Settings)")]
     [SerializeField] string vrScene = "Tank_VR";
@@ -25,10 +34,20 @@ public class SessionService : MonoBehaviour
     [SerializeField] GameObject linkPrefab;
     [SerializeField] float hostWaitTimeout = 90f;
     [SerializeField] float connectTimeout = 30f;
-    [SerializeField] float partnerTimeout = 120f;
+    [SerializeField] float partnerTimeout = 120f;     // первый вход в игру
 
+    [Header("Реконнект")]
+    [Tooltip("Сколько хост ждёт вернувшегося партнёра, прежде чем выйти в меню")]
+    [SerializeField] float hostWaitForPartnerGrace = 180f;
+    [Tooltip("Сколько клиент пытается переподключиться к хосту")]
+    [SerializeField] float clientReconnectGrace = 90f;
+    [SerializeField] bool showDebugOverlay = true;    // простой IMGUI-текст, пока нет своего HUD
+
+    NetworkManager net;
     Coroutine co;
-    bool inGame, waitOk;
+    bool inGame, waitOk, reconnectOk;
+    ulong curHostId;
+    GUIStyle overlayStyle;
 
     void Awake()
     {
@@ -42,7 +61,7 @@ public class SessionService : MonoBehaviour
         var lobby = SteamLobbyService.I;
         if (!lobby) return;
         lobby.OnGameStart += OnGameStart;
-        lobby.OnPartnerLeft += OnPartnerLeft;
+        lobby.OnMemberLeft += OnMemberLeft;
     }
 
     void OnDestroy()
@@ -51,7 +70,7 @@ public class SessionService : MonoBehaviour
         var lobby = SteamLobbyService.I;
         if (!lobby) return;
         lobby.OnGameStart -= OnGameStart;
-        lobby.OnPartnerLeft -= OnPartnerLeft;
+        lobby.OnMemberLeft -= OnMemberLeft;
     }
 
     // Кнопка «Старт» у владельца лобби
@@ -61,83 +80,160 @@ public class SessionService : MonoBehaviour
     {
         if (inGame) return;   // Steam может прислать событие дважды
         inGame = true;
+        curHostId = hostSteamId;
         co = StartCoroutine(Run(hostSteamId));
     }
 
-    void OnPartnerLeft()
+    // Выход из Steam-лобби. Хост выход клиента игнорирует (ждёт возвращения).
+    // Клиент уходит только если из лобби вышел именно ХОСТ.
+    void OnMemberLeft(ulong steamId)
     {
-        // В лобби (до старта) выход партнёра игру не рушит
-        if (inGame) LeaveSession("Партнёр вышел из игры");
+        if (!inGame) return;
+        if (steamId == curHostId && steamId != SteamUser.GetSteamID().m_SteamID)
+            LeaveSession("Хост вышел из игры");
     }
 
     IEnumerator Run(ulong hostId)
     {
-        Debug.Log($"[Session] Run: hostId={hostId}, я={SteamUser.GetSteamID().m_SteamID}, isHost={hostId == SteamUser.GetSteamID().m_SteamID}, mode={GameSettings.Mode}");
+        ulong me = SteamUser.GetSteamID().m_SteamID;
+        bool isHost = hostId == me;
+        Debug.Log($"[Session] Run: hostId={hostId}, я={me}, isHost={isHost}, mode={GameSettings.Mode}");
 
-        var net = networkManager;
-        if (!net) net = GetComponent<NetworkManager>();       // fallback: ищем на том же объекте
-        if (!net) net = FindObjectOfType<NetworkManager>();   // последний шанс
-        Debug.Log($"[Session] NetworkManager: {(net ? net.name : "NULL")}");
+        net = networkManager;
+        if (!net) net = GetComponent<NetworkManager>();
+        if (!net) net = FindFirstObjectByType<NetworkManager>();
         if (!net) { LeaveSession("NetworkManager не найден: проверь префаб NetworkRoot"); yield break; }
-        bool isHost = hostId == SteamUser.GetSteamID().m_SteamID;
-        if (isHost && !linkPrefab) { LeaveSession("Не назначен префаб TankLink"); yield break; }
-
-        // Закомментируй на время теста:
-        // if (isHost && GameSettings.IsVR) { LeaveSession("Хостом должен быть игрок на ПК"); yield break; }
-        // if (!isHost && !GameSettings.IsVR) { LeaveSession("Клиентом должен быть VR-игрок"); yield break; }
-
         if (isHost && !linkPrefab) { LeaveSession("В SessionService не назначен префаб TankLink"); yield break; }
 
-
-        // 1. Своя сцена. Single: меню, его камеры и EventSystem уходят, [NetworkRoot] остаётся.
+        // 1. Своя сцена
         yield return SceneManager.LoadSceneAsync(GameSettings.IsVR ? vrScene : pcScene);
         if (!string.IsNullOrEmpty(levelScene))
         {
             yield return SceneManager.LoadSceneAsync(levelScene, LoadSceneMode.Additive);
-            SceneManager.SetActiveScene(SceneManager.GetSceneByName(levelScene));   // сюда Mirror спавнит объекты
+            SceneManager.SetActiveScene(SceneManager.GetSceneByName(levelScene));
         }
 
         // 2. Подключение
         if (isHost)
         {
             net.StartHost();
-            SteamLobbyService.I.SetHostUp();   // сигнал клиенту: можно подключаться
+            SteamLobbyService.I.SetHostUp();
 
             yield return Wait(() => NetPlayer.All.Count >= 2, partnerTimeout);
             if (!waitOk) { LeaveSession("Второй игрок не подключился"); yield break; }
 
             SpawnLink();
+            yield return HostLoop();
         }
         else
         {
             yield return Wait(() => SteamLobbyService.I.IsHostUp(hostId), hostWaitTimeout);
             if (!waitOk) { LeaveSession("Хост не запустил игру"); yield break; }
 
-            net.networkAddress = hostId.ToString();   // FizzySteamworks: адрес = SteamID хоста
-            net.StartClient();
-
+            if (!ConnectOnce(hostId)) { LeaveSession("Не удалось подключиться к хосту"); yield break; }
             yield return Wait(() => NetworkClient.isConnected, connectTimeout);
             if (!waitOk) { LeaveSession("Не удалось подключиться к хосту"); yield break; }
 
             yield return Wait(() => TankLink.Instance != null, connectTimeout);
             if (!waitOk) { LeaveSession("Связь с танком не установлена"); yield break; }
-        }
 
-        // 3. Игра идёт. Разрыв связи или выход партнёра = в меню.
+            yield return ClientLoop(hostId);
+        }
+    }
+
+    // ───────────── ХОСТ: игра идёт, партнёр может отваливаться и возвращаться ─────────────
+    IEnumerator HostLoop()
+    {
+        float awaySince = -1f;
+
         while (true)
         {
-            if (!NetworkClient.isConnected || NetPlayer.All.Count < 2)
+            if (!NetworkServer.active)
             {
-                LeaveSession("Партнёр вышел из игры");
+                LeaveSession("Сервер остановлен");
                 yield break;
+            }
+
+            if (NetPlayer.All.Count >= 2)
+            {
+                if (awaySince >= 0f) { awaySince = -1f; SetStatus(null); }
+
+                // TankLink умирает вместе с соединением клиента, при возврате спавним новый
+                if (!TankLink.Instance) SpawnLink();
+            }
+            else
+            {
+                if (awaySince < 0f) awaySince = Time.unscaledTime;
+                float left = hostWaitForPartnerGrace - (Time.unscaledTime - awaySince);
+                if (left <= 0f)
+                {
+                    LeaveSession("Партнёр не вернулся");
+                    yield break;
+                }
+                SetStatus($"Партнёр отключился. Ждём возвращения... {Mathf.CeilToInt(left)} с");
             }
             yield return null;
         }
     }
 
+    // ───────────── КЛИЕНТ: при разрыве пытаемся переподключиться ─────────────
+    IEnumerator ClientLoop(ulong hostId)
+    {
+        while (true)
+        {
+            if (!NetworkClient.isConnected)
+            {
+                yield return ClientReconnect(hostId);
+                if (!reconnectOk)
+                {
+                    LeaveSession("Не удалось переподключиться к хосту");
+                    yield break;
+                }
+            }
+            yield return null;
+        }
+    }
+
+    IEnumerator ClientReconnect(ulong hostId)
+    {
+        reconnectOk = false;
+        float deadline = Time.unscaledTime + clientReconnectGrace;
+        int attempt = 0;
+
+        while (Time.unscaledTime < deadline)
+        {
+            attempt++;
+            SetStatus($"Связь потеряна. Переподключение (попытка {attempt})...");
+
+            if (NetworkClient.active) net.StopClient();
+            NetPlayer.All.Clear();
+            yield return new WaitForSecondsRealtime(1f);
+
+            if (!ConnectOnce(hostId)) continue;
+
+            // ждём и соединения, и появления нового TankLink
+            yield return Wait(() => NetworkClient.isConnected && TankLink.Instance != null, connectTimeout);
+            if (waitOk)
+            {
+                reconnectOk = true;
+                SetStatus(null);
+                yield break;
+            }
+        }
+        SetStatus(null);
+    }
+
+    bool ConnectOnce(ulong hostId)
+    {
+        net.networkAddress = hostId.ToString();   // FizzySteamworks: адрес = SteamID хоста
+        net.StartClient();
+        return NetworkClient.active;
+    }
+
     void SpawnLink()
     {
-        var vr = NetPlayer.All.Find(p => !p.isLocalPlayer);   // владелец = VR-игрок (клиент): он публикует позу корпуса
+        var vr = NetPlayer.All.Find(p => !p.isLocalPlayer);   // владелец = VR-игрок (клиент)
+        if (vr == null || vr.connectionToClient == null) return;
 
         // Появляемся там, где стоит ПК-танк, чтобы он не «прыгнул» до первого пакета от VR
         var follower = FindFirstObjectByType<HullFollower>();
@@ -145,7 +241,8 @@ public class SessionService : MonoBehaviour
         Quaternion rot = follower ? follower.transform.rotation : Quaternion.identity;
 
         var link = Instantiate(linkPrefab, pos, rot);
-        NetworkServer.Spawn(link, vr != null ? vr.connectionToClient : null);
+        NetworkServer.Spawn(link, vr.connectionToClient);
+        Debug.Log("[Session] TankLink заспавнен");
     }
 
     IEnumerator Wait(Func<bool> condition, float timeout)
@@ -158,10 +255,19 @@ public class SessionService : MonoBehaviour
         }
     }
 
+    static void SetStatus(string s)
+    {
+        if (Status == s) return;
+        Status = s;
+        OnStatusChanged?.Invoke(s);
+    }
+
     public void LeaveSession(string message = null)
     {
         if (co != null) { StopCoroutine(co); co = null; }
         inGame = false;
+        curHostId = 0;
+        SetStatus(null);
 
         var nm = NetworkManager.singleton;
         if (nm)
@@ -176,5 +282,22 @@ public class SessionService : MonoBehaviour
 
         MenuMessage = message;
         SceneManager.LoadScene(menuScene);
+    }
+
+    // Временный оверлей (на ПК виден сразу; для VR подпишись на OnStatusChanged в своём HUD)
+    void OnGUI()
+    {
+        if (!showDebugOverlay || string.IsNullOrEmpty(Status)) return;
+        if (overlayStyle == null)
+        {
+            overlayStyle = new GUIStyle(GUI.skin.label)
+            {
+                alignment = TextAnchor.MiddleCenter,
+                fontSize = 24,
+                fontStyle = FontStyle.Bold
+            };
+            overlayStyle.normal.textColor = Color.yellow;
+        }
+        GUI.Label(new Rect(0, 30, Screen.width, 50), Status, overlayStyle);
     }
 }
